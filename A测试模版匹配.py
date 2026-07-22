@@ -464,6 +464,7 @@ class MapLocatorApp:
         except Exception:
             small_map = None
         if small_map is None:
+            # 兜底 PIL（与旧项目一致）
             screenshot = ImageGrab.grab(bbox=SMALL_MAP_BOX)
             small_map = cv2.cvtColor(np.array(screenshot), cv2.COLOR_RGB2BGR)
 

@@ -311,8 +311,19 @@ class 实时坐标角度识别器:
         )
 
     def 读取状态(self) -> 识别状态:
-        small_map_bgr, _ = 角度模块.grab_bbox_bgr(小地图区域)
-        angle_image_bgr, _ = 角度模块.grab_bbox_bgr(当前角度区域())
+        角度区 = 当前角度区域()
+        # 并集一次截图再裁，减少系统调用与帧间不同步
+        if hasattr(角度模块, "grab_regions_bgr"):
+            crops = 角度模块.grab_regions_bgr(小地图区域, 角度区)
+            small_map_bgr = crops.get(tuple(小地图区域)) or crops.get(小地图区域)
+            angle_image_bgr = crops.get(tuple(角度区)) or crops.get(角度区)
+            if small_map_bgr is None:
+                small_map_bgr, _ = 角度模块.grab_bbox_bgr(小地图区域)
+            if angle_image_bgr is None:
+                angle_image_bgr, _ = 角度模块.grab_bbox_bgr(角度区)
+        else:
+            small_map_bgr, _ = 角度模块.grab_bbox_bgr(小地图区域)
+            angle_image_bgr, _ = 角度模块.grab_bbox_bgr(角度区)
         return self.从截图识别(small_map_bgr, angle_image_bgr)
 
     def 生成预览图(self, 状态: 识别状态) -> np.ndarray:

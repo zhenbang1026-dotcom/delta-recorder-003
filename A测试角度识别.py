@@ -840,40 +840,50 @@ def analyze_fullscreen_angle(
 # 截屏 & 诊断工具
 # ===========================================================================
 
-def grab_bbox_bgr(bbox: tuple[int, int, int, int]) -> tuple[np.ndarray, str]:
-    """
-    按指定边界框截取屏幕区域（统一 dxcam，最高画质）。
-
-    Args:
-        bbox (tuple[int, int, int, int]): (x1, y1, x2, y2) 屏幕坐标
-
-    Returns:
-        tuple[numpy.ndarray, str]: (BGR图像, 截图后端名称 "dxcam")
-    """
+def _load_capture_mod():
     import importlib.util
     import unicodedata
 
     base = Path(__file__).resolve().parent
     target = unicodedata.normalize("NFC", "dx截图")
-    mod = None
     for py in base.glob("*.py"):
         if unicodedata.normalize("NFC", py.stem) == target:
             name = "dx_capture_mod"
             if name in sys.modules:
-                mod = sys.modules[name]
-            else:
-                spec = importlib.util.spec_from_file_location(name, py)
-                mod = importlib.util.module_from_spec(spec)
-                sys.modules[name] = mod
-                spec.loader.exec_module(mod)
-            break
-    if mod is None:
-        # 直接 import
-        try:
-            import dx截图 as mod  # type: ignore
-        except ModuleNotFoundError as exc:
-            raise RuntimeError("缺少 dx截图 模块") from exc
-    return mod.grab_bbox_bgr(bbox)
+                return sys.modules[name]
+            spec = importlib.util.spec_from_file_location(name, py)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+    try:
+        import dx截图 as mod  # type: ignore
+        return mod
+    except ModuleNotFoundError as exc:
+        raise RuntimeError("缺少 dx截图 模块") from exc
+
+
+def grab_bbox_bgr(bbox: tuple[int, int, int, int]) -> tuple[np.ndarray, str]:
+    """
+    按指定边界框截取屏幕区域。
+
+    默认 GDI（稳定、低抖动），失败回落 mss/PIL。
+    """
+    return _load_capture_mod().grab_bbox_bgr(bbox)
+
+
+def grab_regions_bgr(
+    *regions: tuple[int, int, int, int],
+) -> dict[tuple[int, int, int, int], np.ndarray]:
+    """一次截取多区域并集后裁切，返回 {region: BGR}。"""
+    mod = _load_capture_mod()
+    if hasattr(mod, "grab_union_crop"):
+        return mod.grab_union_crop(regions)
+    out = {}
+    for r in regions:
+        img, _ = grab_bbox_bgr(r)
+        out[tuple(int(v) for v in r)] = img
+    return out
 
 
 def diagnose_capture(image_bgr, colors, tolerance, hsv_mode):

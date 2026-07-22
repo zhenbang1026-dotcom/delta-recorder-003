@@ -792,21 +792,34 @@ class 实时定位器:
     def _读取状态_无锁(self) -> tuple[int, int, float]:
         self._角度复查诊断 = ""
         设置识别诊断状态(self, "识别坐标中")
-        小地图图像 = self._截图区域(self.小地图截图区域)
+        小地图图像, 角度图像 = self._截图小地图与角度()
         x, y = self._识别坐标(小地图图像)
         设置识别诊断状态(self, "识别角度中")
-        角度图像 = self._截图区域(self.角度截图区域)
-        angle = self._确认角度跳变(x, y, self._识别角度(角度图像), lambda: self._识别角度(角度图像))
+        angle = self._确认角度跳变(
+            x, y, self._识别角度(角度图像), lambda: self._识别角度(self._截图区域(self.角度截图区域))
+        )
         self.最近状态 = (x, y, angle)
         设置识别诊断状态(self, self._角度复查诊断 or "识别完成")
         return self.最近状态
+
+    def _截图小地图与角度(self):
+        """并集一次截图再裁小地图/角度区，降低抖动与系统开销。"""
+        地图区 = tuple(int(v) for v in self.小地图截图区域)
+        角度区 = tuple(int(v) for v in self.角度截图区域)
+        角度模块 = getattr(合并识别模块, "角度模块", None)
+        if 角度模块 is not None and hasattr(角度模块, "grab_regions_bgr"):
+            crops = 角度模块.grab_regions_bgr(地图区, 角度区)
+            小地图 = crops.get(地图区)
+            角度图 = crops.get(角度区)
+            if 小地图 is not None and 角度图 is not None:
+                return 小地图, 角度图
+        return self._截图区域(地图区), self._截图区域(角度区)
 
     def _截图区域(self, 区域: tuple[int, int, int, int]):
         角度模块 = getattr(合并识别模块, "角度模块", None)
         if 角度模块 is not None and hasattr(角度模块, "grab_bbox_bgr"):
             图像, _ = 角度模块.grab_bbox_bgr(区域)
             return 图像
-        # 兜底：直接走 dx截图
         try:
             import dx截图 as _dx
             图像 = _dx.grab_region(区域[0], 区域[1], 区域[2], 区域[3])
@@ -814,7 +827,7 @@ class 实时定位器:
                 return 图像
         except Exception:
             pass
-        raise RuntimeError(f"dxcam 截图失败: {区域}")
+        raise RuntimeError(f"截图失败: {区域}")
 
     def 从全屏图像读取状态(self, 全屏图像) -> tuple[int, int, float]:
         self._角度复查诊断 = ""
@@ -872,7 +885,7 @@ class 寻路记录器:
             except Exception:
                 图像 = None
             if 图像 is None:
-                return
+                return  # 诊断截图失败不影响寻路
             名称 = "{}_{:03d}_{}.png".format(
                 time.strftime("%Y%m%d_%H%M%S"),
                 int(time.time() * 1000) % 1000,
@@ -1560,24 +1573,52 @@ def 刷新识别状态(
     定位器,
     预览更新函数=None,
     刷新间隔毫秒: int = 500,
+    暂停判定=None,
 ) -> None:
+    """定时刷新识别状态。
+
+    暂停判定: 可选 callable，返回 True 时跳过实际截图识别（寻路中避免与控制环抢截图）。
+    """
+    暂停 = False
     try:
-        状态 = 定位器.读取状态()
-        识别状态变量.set(格式化识别状态文本(状态))
-        if 诊断状态变量 is not None:
-            诊断状态变量.set(格式化诊断状态文本(定位器))
-        if 控制详情变量 is not None:
-            控制详情变量.set(格式化控制详情文本(定位器))
-        if 预览更新函数 is not None:
-            预览更新函数(定位器.生成预览图(状态))
-    except Exception as exc:
-        识别状态变量.set(
-            格式化识别状态文本(错误=str(exc), 最近状态=getattr(定位器, "最近状态", None))
-        )
-        if 诊断状态变量 is not None:
-            诊断状态变量.set(格式化诊断状态文本(定位器))
-        if 控制详情变量 is not None:
-            控制详情变量.set(格式化控制详情文本(定位器))
+        if 暂停判定 is not None:
+            暂停 = bool(暂停判定())
+    except Exception:
+        暂停 = False
+
+    if not 暂停:
+        try:
+            状态 = 定位器.读取状态()
+            识别状态变量.set(格式化识别状态文本(状态))
+            if 诊断状态变量 is not None:
+                诊断状态变量.set(格式化诊断状态文本(定位器))
+            if 控制详情变量 is not None:
+                控制详情变量.set(格式化控制详情文本(定位器))
+            if 预览更新函数 is not None:
+                预览更新函数(定位器.生成预览图(状态))
+        except Exception as exc:
+            识别状态变量.set(
+                格式化识别状态文本(错误=str(exc), 最近状态=getattr(定位器, "最近状态", None))
+            )
+            if 诊断状态变量 is not None:
+                诊断状态变量.set(格式化诊断状态文本(定位器))
+            if 控制详情变量 is not None:
+                控制详情变量.set(格式化控制详情文本(定位器))
+    else:
+        # 寻路中：只展示缓存状态，不抢截图
+        最近 = getattr(定位器, "最近状态", None)
+        if 最近 is not None:
+            识别状态变量.set(格式化识别状态文本(最近) + " | 寻路中(缓存)")
+            if 诊断状态变量 is not None:
+                诊断状态变量.set(格式化诊断状态文本(定位器))
+            if 控制详情变量 is not None:
+                控制详情变量.set(格式化控制详情文本(定位器))
+            if 预览更新函数 is not None:
+                try:
+                    预览更新函数(定位器.生成预览图(最近))
+                except Exception:
+                    pass
+
     根窗口.after(
         刷新间隔毫秒,
         lambda: 刷新识别状态(
@@ -1588,6 +1629,7 @@ def 刷新识别状态(
             定位器=定位器,
             预览更新函数=预览更新函数,
             刷新间隔毫秒=刷新间隔毫秒,
+            暂停判定=暂停判定,
         ),
     )
 
@@ -1767,6 +1809,8 @@ def 启动巡航界面() -> None:
                 控制详情变量=控制详情变量,
                 定位器=监视定位器,
                 预览更新函数=更新预览图,
+                # 寻路进行中暂停 UI 截图识别，避免与控制环争抢
+                暂停判定=lambda: 巡航中["value"],
             ),
         )
     root.after(50, 轮询esc关闭)
