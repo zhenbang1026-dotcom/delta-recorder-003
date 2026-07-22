@@ -313,16 +313,23 @@ class 实时坐标角度识别器:
     def 读取状态(self) -> 识别状态:
         角度区 = 当前角度区域()
         # 并集一次截图再裁，减少系统调用与帧间不同步
+        # 注意：不能对 numpy 数组写 `a or b`，会触发
+        # "truth value of an array ... is ambiguous"
+        small_map_bgr = None
+        angle_image_bgr = None
         if hasattr(角度模块, "grab_regions_bgr"):
             crops = 角度模块.grab_regions_bgr(小地图区域, 角度区)
-            small_map_bgr = crops.get(tuple(小地图区域)) or crops.get(小地图区域)
-            angle_image_bgr = crops.get(tuple(角度区)) or crops.get(角度区)
+            key_map = tuple(int(v) for v in 小地图区域)
+            key_ang = tuple(int(v) for v in 角度区)
+            small_map_bgr = crops.get(key_map)
             if small_map_bgr is None:
-                small_map_bgr, _ = 角度模块.grab_bbox_bgr(小地图区域)
+                small_map_bgr = crops.get(小地图区域)
+            angle_image_bgr = crops.get(key_ang)
             if angle_image_bgr is None:
-                angle_image_bgr, _ = 角度模块.grab_bbox_bgr(角度区)
-        else:
+                angle_image_bgr = crops.get(角度区)
+        if small_map_bgr is None:
             small_map_bgr, _ = 角度模块.grab_bbox_bgr(小地图区域)
+        if angle_image_bgr is None:
             angle_image_bgr, _ = 角度模块.grab_bbox_bgr(角度区)
         return self.从截图识别(small_map_bgr, angle_image_bgr)
 
