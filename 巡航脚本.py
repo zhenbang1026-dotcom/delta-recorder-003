@@ -37,8 +37,10 @@ except ModuleNotFoundError:
 
 每度像素 = 100 / 3
 小地图区域 = (57, 116, 200, 235)
-# text 项目雷达区 left,top,right,bottom
-角度区域 = (34, 78, 227, 271)
+# 默认旧算法 ROI；实际随角度模式切换
+角度区域 = (119, 161, 146, 188)
+角度区域_旧 = (119, 161, 146, 188)
+角度区域_新 = (34, 78, 227, 271)
 地图文件路径 = "maps/DB.png"
 小地图宽度 = 143
 小地图高度 = 119
@@ -416,10 +418,20 @@ class 实时定位器:
         *,
         地图路径: str = 地图文件路径,
         小地图截图区域: tuple[int, int, int, int] = 小地图区域,
-        角度截图区域: tuple[int, int, int, int] = 角度区域,
+        角度截图区域: tuple[int, int, int, int] | None = None,
+        角度模式: str | None = None,
     ):
         self._加载依赖()
         self.小地图截图区域 = 小地图截图区域
+        if 角度模式 is not None:
+            合并识别模块.设置角度模式(角度模式)
+        self.角度模式 = 合并识别模块.当前角度模式()
+        # 未显式传入时，按当前角度模式选 ROI
+        if 角度截图区域 is None:
+            try:
+                角度截图区域 = 合并识别模块.当前角度区域()
+            except Exception:
+                角度截图区域 = 角度区域
         self.角度截图区域 = 角度截图区域
         self.大地图 = self._cv2.imread(str(Path(地图路径)))
         if self.大地图 is None:
@@ -452,6 +464,17 @@ class 实时定位器:
         self._合并识别器 = 合并识别模块.实时坐标角度识别器(
             地图匹配器=合并识别模块.单独坐标识别器(地图路径)
         )
+
+    def 设置角度模式(self, 模式: str) -> str:
+        """切换角度算法，并同步截图 ROI。"""
+        mode = 合并识别模块.设置角度模式(模式)
+        self.角度模式 = mode
+        try:
+            self.角度截图区域 = 合并识别模块.当前角度区域()
+        except Exception:
+            self.角度截图区域 = 角度区域_新 if mode == "text_stable" else 角度区域_旧
+        self.最近状态 = None
+        return mode
 
     def _加载依赖(self) -> None:
         try:
@@ -1572,27 +1595,47 @@ def 刷新识别状态(
 def 启动巡航界面() -> None:
     import threading
     import tkinter as tk
-    from tkinter import filedialog, messagebox
+    from tkinter import filedialog, messagebox, ttk
 
     root = tk.Tk()
-    root.title("巡航启动器")
-    root.geometry("860x740")
-    root.minsize(760, 620)
+    root.title("巡航启动器 · 角度模式可选")
+    root.geometry("900x780")
+    root.minsize(780, 660)
 
     路径变量 = tk.StringVar()
     状态变量 = tk.StringVar(value="请选择路线文件")
     识别状态变量 = tk.StringVar(value=格式化识别状态文本())
     诊断状态变量 = tk.StringVar(value=格式化诊断状态文本())
     控制详情变量 = tk.StringVar(value=格式化控制详情文本())
+    # 默认旧算法（更丝滑）；可选新算法加稳
+    角度模式变量 = tk.StringVar(value="legacy")
+    角度模式说明 = tk.StringVar(value="")
     预览照片 = {"image": None}
     停止事件 = threading.Event()
+    巡航中 = {"value": False}
 
     try:
-        监视定位器 = 实时定位器()
+        监视定位器 = 实时定位器(角度模式="legacy")
     except Exception as exc:
         监视定位器 = None
         识别状态变量.set(格式化识别状态文本(错误=str(exc)))
         诊断状态变量.set(f"诊断: 控制=初始化失败 | 识别={str(exc)}")
+
+    def 同步角度模式说明() -> None:
+        mode = 角度模式变量.get()
+        if mode == "text_stable":
+            角度模式说明.set(
+                "新算法加稳：text 箭头 + EMA/跳变确认 | 雷达区 34,78,227,271"
+            )
+        else:
+            角度模式说明.set(
+                "旧算法：legacy 颜色轮廓 | 角度区 119,161,146,188（推荐，更丝滑）"
+            )
+        if 监视定位器 is not None and not 巡航中["value"]:
+            try:
+                监视定位器.设置角度模式(mode)
+            except Exception as exc:
+                状态变量.set(f"切换角度模式失败: {exc}")
 
     def 更新预览图(图像bgr) -> None:
         预览照片["image"] = 缩放为Tk图片(图像bgr)
@@ -1608,8 +1651,11 @@ def 启动巡航界面() -> None:
             状态变量.set("路线文件已选择")
 
     def 恢复按钮状态() -> None:
+        巡航中["value"] = False
         开始按钮.config(state="normal")
         选择按钮.config(state="normal")
+        for w in 角度单选控件:
+            w.config(state="normal")
 
     def 安全派发(callback) -> None:
         try:
@@ -1632,9 +1678,24 @@ def 启动巡航界面() -> None:
             messagebox.showerror("启动失败", str(exc))
             return
 
+        if 监视定位器 is None:
+            messagebox.showerror("启动失败", "定位器未初始化")
+            return
+
+        mode = 角度模式变量.get()
+        try:
+            监视定位器.设置角度模式(mode)
+        except Exception as exc:
+            messagebox.showerror("启动失败", f"角度模式无效: {exc}")
+            return
+
         开始按钮.config(state="disabled")
         选择按钮.config(state="disabled")
-        状态变量.set(构建开始状态文本(默认启动延迟秒数))
+        for w in 角度单选控件:
+            w.config(state="disabled")
+        巡航中["value"] = True
+        标签 = 合并识别模块.当前角度模式标签()
+        状态变量.set(f"{构建开始状态文本(默认启动延迟秒数)} | 角度={标签}")
 
         def worker() -> None:
             try:
@@ -1652,6 +1713,32 @@ def 启动巡航界面() -> None:
 
     tk.Label(root, text="路线文件").pack(anchor="w", padx=20, pady=(18, 6))
     tk.Entry(root, textvariable=路径变量, state="readonly", width=62).pack(padx=20, fill="x")
+
+    模式框 = tk.LabelFrame(root, text="角度识别模式", padx=10, pady=8)
+    模式框.pack(anchor="w", padx=20, pady=(12, 0), fill="x")
+    角度单选控件 = []
+    rb1 = ttk.Radiobutton(
+        模式框,
+        text="旧算法（legacy，推荐更丝滑）",
+        value="legacy",
+        variable=角度模式变量,
+        command=同步角度模式说明,
+    )
+    rb1.pack(anchor="w")
+    角度单选控件.append(rb1)
+    rb2 = ttk.Radiobutton(
+        模式框,
+        text="新算法加稳（text 箭头 + EMA/跳变确认）",
+        value="text_stable",
+        variable=角度模式变量,
+        command=同步角度模式说明,
+    )
+    rb2.pack(anchor="w")
+    角度单选控件.append(rb2)
+    tk.Label(模式框, textvariable=角度模式说明, fg="#555555", anchor="w", justify="left").pack(
+        anchor="w", pady=(4, 0)
+    )
+    同步角度模式说明()
 
     按钮框 = tk.Frame(root)
     按钮框.pack(anchor="w", padx=20, pady=12)

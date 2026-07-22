@@ -30,13 +30,84 @@ from PIL import Image, ImageGrab, ImageTk
 DEFAULT_INTERVAL = 0.2
 ANGLE_DEFAULT_COLORS = ["F0E791", "9AE77E", "95BBE8", "94BAE8", "94BAE7", "84A4CA", "8EB2DE"]
 ANGLE_DEFAULT_IMAGE = "实时截图.png"
-# text 项目雷达区 left,top,right,bottom（与角度校准截图一致）
-ANGLE_DEFAULT_BBOX = "34,78,227,271"
+# 旧版小 ROI（legacy 颜色轮廓算法）
+ANGLE_LEGACY_BBOX = "119,161,146,188"
+# text 雷达区 left,top,right,bottom（与角度校准截图一致）
+ANGLE_TEXT_BBOX = "34,78,227,271"
+# 默认 bbox 字符串（GUI 兼容）；实际截图区随模式切换
+ANGLE_DEFAULT_BBOX = ANGLE_LEGACY_BBOX
 ANGLE_DEFAULT_TOLERANCE = "45"
 ANGLE_DEFAULT_MIN_AREA = "0"
 
+# 角度模式：legacy=旧算法 | text_stable=text箭头+加稳
+ANGLE_MODE_LEGACY = "legacy"
+ANGLE_MODE_TEXT_STABLE = "text_stable"
+ANGLE_MODE_LABELS = {
+    ANGLE_MODE_LEGACY: "旧算法（legacy）",
+    ANGLE_MODE_TEXT_STABLE: "新算法加稳（text）",
+}
+
+_angle_mode = ANGLE_MODE_LEGACY
+_angle_mode_lock = threading.Lock()
+
 # text 箭头角度识别器（懒加载单例）
 _text_angle_recognizer = None
+_text_angle_stabilizer = None
+
+
+class _AngleStabilizer:
+    """圆形角度平滑：EMA + 大跳变二次确认，减轻 text 算法抖动。"""
+
+    def __init__(
+        self,
+        alpha: float = 0.40,
+        max_jump: float = 35.0,
+        confirm: int = 2,
+        confirm_match: float = 10.0,
+    ) -> None:
+        self.alpha = float(alpha)
+        self.max_jump = float(max_jump)
+        self.confirm = int(confirm)
+        self.confirm_match = float(confirm_match)
+        self.last: float | None = None
+        self.pending: float | None = None
+        self.pending_count = 0
+
+    def reset(self) -> None:
+        self.last = None
+        self.pending = None
+        self.pending_count = 0
+
+    @staticmethod
+    def _delta(a: float, b: float) -> float:
+        return (b - a + 180.0) % 360.0 - 180.0
+
+    def update(self, angle: float) -> float:
+        angle = float(angle) % 360.0
+        if self.last is None:
+            self.last = angle
+            return angle
+        d = self._delta(self.last, angle)
+        if abs(d) > self.max_jump:
+            if (
+                self.pending is not None
+                and abs(self._delta(self.pending, angle)) <= self.confirm_match
+            ):
+                self.pending_count += 1
+            else:
+                self.pending = angle
+                self.pending_count = 1
+            if self.pending_count >= self.confirm:
+                self.last = angle
+                self.pending = None
+                self.pending_count = 0
+                return angle
+            return float(self.last)
+        blended = (self.last + self.alpha * d) % 360.0
+        self.last = blended
+        self.pending = None
+        self.pending_count = 0
+        return blended
 
 
 def _get_text_angle_recognizer():
@@ -61,6 +132,64 @@ def _get_text_angle_recognizer():
     spec.loader.exec_module(mod)
     _text_angle_recognizer = mod.默认识别器(静默=True)
     return _text_angle_recognizer
+
+
+def _get_text_stabilizer() -> _AngleStabilizer:
+    global _text_angle_stabilizer
+    if _text_angle_stabilizer is None:
+        _text_angle_stabilizer = _AngleStabilizer()
+    return _text_angle_stabilizer
+
+
+def normalize_angle_mode(mode: str | None) -> str:
+    value = (mode or ANGLE_MODE_LEGACY).strip().lower()
+    aliases = {
+        "legacy": ANGLE_MODE_LEGACY,
+        "old": ANGLE_MODE_LEGACY,
+        "旧": ANGLE_MODE_LEGACY,
+        "旧算法": ANGLE_MODE_LEGACY,
+        "text": ANGLE_MODE_TEXT_STABLE,
+        "text_stable": ANGLE_MODE_TEXT_STABLE,
+        "new": ANGLE_MODE_TEXT_STABLE,
+        "新": ANGLE_MODE_TEXT_STABLE,
+        "新算法": ANGLE_MODE_TEXT_STABLE,
+        "新算法加稳": ANGLE_MODE_TEXT_STABLE,
+    }
+    if value not in aliases and value not in (ANGLE_MODE_LEGACY, ANGLE_MODE_TEXT_STABLE):
+        raise ValueError(f"未知角度模式: {mode}")
+    return aliases.get(value, value)
+
+
+def set_angle_mode(mode: str) -> str:
+    """切换角度算法；返回规范化模式名。"""
+    global _angle_mode
+    mode = normalize_angle_mode(mode)
+    with _angle_mode_lock:
+        _angle_mode = mode
+        if mode == ANGLE_MODE_TEXT_STABLE:
+            _get_text_stabilizer().reset()
+    return mode
+
+
+def get_angle_mode() -> str:
+    with _angle_mode_lock:
+        return _angle_mode
+
+
+def get_angle_bbox_str(mode: str | None = None) -> str:
+    mode = normalize_angle_mode(mode or get_angle_mode())
+    if mode == ANGLE_MODE_TEXT_STABLE:
+        return ANGLE_TEXT_BBOX
+    return ANGLE_LEGACY_BBOX
+
+
+def get_angle_bbox(mode: str | None = None) -> tuple[int, int, int, int]:
+    return parse_bbox(get_angle_bbox_str(mode))
+
+
+def get_angle_mode_label(mode: str | None = None) -> str:
+    mode = normalize_angle_mode(mode or get_angle_mode())
+    return ANGLE_MODE_LABELS.get(mode, mode)
 
 # ===========================================================================
 # 通用工具函数
@@ -623,32 +752,43 @@ class AnalysisResult:
         self.color_hex = color_hex
 
 
-def analyze_image(image_bgr, colors, tolerance, min_area, clean_mask, region, hsv_mode=False):
-    """
-    角度分析入口（已替换为 text 项目箭头质心算法）。
+def _analyze_image_legacy(image_bgr, colors, tolerance, min_area, clean_mask, region, hsv_mode=False):
+    """旧版：多颜色轮廓 + 北向 atan2（legacy_delta 原算法）。"""
+    cropped, offset = crop_region(image_bgr, region)
+    errors = []
+    for color_hex, color_rgb in colors:
+        modes = [hsv_mode]
+        if not hsv_mode:
+            modes.append(True)
+        last_error = None
+        for current_hsv_mode in modes:
+            try:
+                angle, origin, target, mask, contours = detect_angle_with_fallback(
+                    cropped, color_rgb, tolerance, min_area, clean_mask, current_hsv_mode)
+                debug = draw_angle_debug(cropped, angle, origin, target, contours)
+                return AnalysisResult(angle, origin, target, debug, mask, offset, color_hex)
+            except RuntimeError as exc:
+                last_error = exc
+        errors.append(f"#{color_hex}: {last_error}")
+    raise RuntimeError("没有匹配到配置颜色。" + " | ".join(errors))
 
-    仍保持原函数签名，便于巡航/录制代码零改动调用。
-    colors/tolerance/min_area/clean_mask/hsv_mode 参数保留兼容，不再使用。
-    """
+
+def _analyze_image_text_stable(image_bgr, colors, tolerance, min_area, clean_mask, region, hsv_mode=False):
+    """新版：text 箭头算法 + 角度加稳。"""
     del colors, tolerance, min_area, clean_mask, hsv_mode
     cropped, offset = crop_region(image_bgr, region)
     recognizer = _get_text_angle_recognizer()
-    angle = recognizer.识别角度(图像数据=cropped, 显示=False)
-    if angle is None:
+    raw_angle = recognizer.识别角度(图像数据=cropped, 显示=False)
+    if raw_angle is None:
         raise RuntimeError("无法识别当前朝向（text箭头算法）")
+    angle = _get_text_stabilizer().update(float(raw_angle))
     detail = recognizer.最近详情 or {}
     origin = detail.get("origin") or (0.0, 0.0)
     target = detail.get("target") or origin
     mask = detail.get("mask")
     debug_src = detail.get("debug")
     if debug_src is not None:
-        debug = draw_angle_debug(
-            debug_src,
-            float(angle),
-            origin,
-            target,
-            [],
-        )
+        debug = draw_angle_debug(debug_src, float(angle), origin, target, [])
     else:
         debug = draw_angle_debug(cropped, float(angle), origin, target, [])
     if mask is None:
@@ -661,6 +801,23 @@ def analyze_image(image_bgr, colors, tolerance, min_area, clean_mask, region, hs
         mask,
         offset,
         "9AE77E",
+    )
+
+
+def analyze_image(image_bgr, colors, tolerance, min_area, clean_mask, region, hsv_mode=False):
+    """
+    角度分析入口（按全局模式分发）。
+
+    - legacy: 旧颜色轮廓算法
+    - text_stable: text 箭头 + EMA/跳变确认加稳
+    """
+    mode = get_angle_mode()
+    if mode == ANGLE_MODE_TEXT_STABLE:
+        return _analyze_image_text_stable(
+            image_bgr, colors, tolerance, min_area, clean_mask, region, hsv_mode
+        )
+    return _analyze_image_legacy(
+        image_bgr, colors, tolerance, min_area, clean_mask, region, hsv_mode
     )
 
 
